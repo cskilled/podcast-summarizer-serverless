@@ -1,0 +1,5 @@
+requests==2.31.0
+sqlalchemy
+psycopg2-binary
+python-dotenv
+boto3

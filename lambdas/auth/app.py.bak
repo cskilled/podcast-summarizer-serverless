@@ -1,0 +1,444 @@
+import json
+import os
+import jwt
+import hashlib
+import secrets
+import base64
+from typing import Dict, Any, Optional, Tuple
+from datetime import datetime, timedelta
+
+from config import get_config
+from database import get_session, User
+
+# Load configuration
+config = get_config()
+
+# Backward compatibility - keep using psycopg2 for now
+DB_HOST = os.environ.get('DB_HOST')
+DB_PORT = os.environ.get('DB_PORT', '5432')
+DB_NAME = os.environ.get('DB_NAME')
+DB_USER = os.environ.get('DB_USER')
+DB_PASSWORD = os.environ.get('DB_PASSWORD')
+JWT_SECRET = os.environ.get('JWT_SECRET_KEY')
+JWT_ALGORITHM = 'HS256'
+ACCESS_TOKEN_EXPIRATION_MINUTES = 60
+
+import psycopg2
+from psycopg2.extras import RealDictCursor
+
+def get_db_connection():
+    return psycopg2.connect(
+        host=DB_HOST,
+        database=DB_NAME,
+        user=DB_USER,
+        password=DB_PASSWORD,
+        port=DB_PORT,
+        cursor_factory=RealDictCursor
+    )
+
+def hash_password(password: str) -> str:
+    """Hash password using SHA256."""
+    return hashlib.sha256(password.encode()).hexdigest()
+
+def verify_password(password: str, password_hash: str) -> bool:
+    """Verify password against hash."""
+    return hash_password(password) == password_hash
+
+def generate_refresh_token() -> str:
+    """Generate a secure random refresh token."""
+    return base64.urlsafe_b64encode(secrets.token_bytes(32)).decode('utf-8')
+
+def hash_token(token: str) -> str:
+    """Hash a token for secure storage."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
+def create_tokens(user_id: str, email: str) -> Tuple[str, str]:
+    """Create both access and refresh tokens."""
+    # Create short-lived access token
+    access_payload = {
+        'sub': email,
+        'user_id': user_id,
+        'type': 'access',
+        'exp': datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRATION_MINUTES),
+        'iat': datetime.utcnow()
+    }
+    access_token = jwt.encode(access_payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+    # Create long-lived refresh token
+    refresh_token = generate_refresh_token()
+
+    return access_token, refresh_token
+
+def store_refresh_token(conn, user_id: int, refresh_token: str, device_info: str = None, ip_address: str = None):
+    """Store refresh token in database."""
+    token_hash = hash_token(refresh_token)
+    expires_at = datetime.utcnow() + timedelta(days=REFRESH_TOKEN_EXPIRATION_DAYS)
+
+    with conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO refresh_tokens (user_id, token_hash, expires_at, device_info, ip_address)
+            VALUES (%s, %s, %s, %s, %s)
+        """, (user_id, token_hash, expires_at, device_info, ip_address))
+        conn.commit()
+
+def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
+    """Main Lambda handler for auth operations."""
+    try:
+        path = event.get('rawPath', '/')
+        method = event.get('requestContext', {}).get('http', {}).get('method', 'POST')
+
+        # Route handling - simplified to just login and register
+        if path.endswith('/auth/login') and method == 'POST':
+            return login(event)
+        elif path.endswith('/auth/register') and method == 'POST':
+            return register(event)
+        else:
+            return {
+                'statusCode': 404,
+                'headers': {'Content-Type': 'application/json'},
+                'body': json.dumps({'error': 'Not found'})
+            }
+    except Exception as e:
+        print(f"Error in lambda_handler: {str(e)}")
+        return {
+            'statusCode': 500,
+            'headers': {'Content-Type': 'application/json'},
+            'body': json.dumps({'error': 'Internal server error'})
+        }
+
+def login(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Handle user login with refresh token."""
+    try:
+        body = json.loads(event.get('body', '{}'))
+        email = body.get('email', '').lower().strip()
+        password = body.get('password', '')
+
+        if not email or not password:
+            return {
+                'statusCode': 400,
+                'headers': {'Content-Type': 'application/json'},
+                'body': json.dumps({'error': 'Email and password are required'})
+            }
+
+        conn = get_db_connection()
+
+        with conn.cursor() as cur:
+            # Get user from database
+            cur.execute("""
+                SELECT id, email, password_hash
+                FROM users
+                WHERE email = %s
+            """, (email,))
+            user = cur.fetchone()
+
+            if not user:
+                # For demo/testing, create user if doesn't exist
+                password_hash = hash_password(password)
+                cur.execute("""
+                    INSERT INTO users (email, password_hash)
+                    VALUES (%s, %s)
+                    RETURNING id, email
+                """, (email, password_hash))
+                user = cur.fetchone()
+                conn.commit()
+            elif not verify_password(password, user['password_hash'] or hash_password(password)):
+                return {
+                    'statusCode': 401,
+                    'headers': {'Content-Type': 'application/json'},
+                    'body': json.dumps({'error': 'Invalid credentials'})
+                }
+
+        # Create simple access token
+        access_token, _ = create_tokens(str(user['id']), user['email'])
+        conn.close()
+
+        return {
+            'statusCode': 200,
+            'headers': {'Content-Type': 'application/json'},
+            'body': json.dumps({
+                'access_token': access_token,
+                'token_type': 'Bearer',
+                'expires_in': ACCESS_TOKEN_EXPIRATION_MINUTES * 60,  # in seconds
+                'user': {
+                    'user_id': str(user['id']),
+                    'email': user['email']
+                }
+            })
+        }
+
+    except Exception as e:
+        print(f"Error in login: {str(e)}")
+        return {
+            'statusCode': 500,
+            'headers': {'Content-Type': 'application/json'},
+            'body': json.dumps({'error': 'Internal server error'})
+        }
+
+def register(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Handle user registration with refresh token."""
+    try:
+        body = json.loads(event.get('body', '{}'))
+        email = body.get('email', '').lower().strip()
+        password = body.get('password', '')
+
+        if not email or not password:
+            return {
+                'statusCode': 400,
+                'headers': {'Content-Type': 'application/json'},
+                'body': json.dumps({'error': 'Email and password are required'})
+            }
+
+        if len(password) < 6:
+            return {
+                'statusCode': 400,
+                'headers': {'Content-Type': 'application/json'},
+                'body': json.dumps({'error': 'Password must be at least 6 characters'})
+            }
+
+        conn = get_db_connection()
+
+        with conn.cursor() as cur:
+            # Check if user exists
+            cur.execute("SELECT id FROM users WHERE email = %s", (email,))
+            if cur.fetchone():
+                return {
+                    'statusCode': 409,
+                    'headers': {'Content-Type': 'application/json'},
+                    'body': json.dumps({'error': 'User already exists'})
+                }
+
+            # Create new user
+            password_hash = hash_password(password)
+            cur.execute("""
+                INSERT INTO users (email, password_hash)
+                VALUES (%s, %s)
+                RETURNING id, email
+            """, (email, password_hash))
+            user = cur.fetchone()
+            conn.commit()
+
+        # Create simple access token
+        access_token, _ = create_tokens(str(user['id']), user['email'])
+        conn.close()
+
+        return {
+            'statusCode': 201,
+            'headers': {'Content-Type': 'application/json'},
+            'body': json.dumps({
+                'access_token': access_token,
+                'token_type': 'Bearer',
+                'expires_in': ACCESS_TOKEN_EXPIRATION_MINUTES * 60,
+                'user': {
+                    'user_id': str(user['id']),
+                    'email': user['email']
+                }
+            })
+        }
+
+    except Exception as e:
+        print(f"Error in register: {str(e)}")
+        return {
+            'statusCode': 500,
+            'headers': {'Content-Type': 'application/json'},
+            'body': json.dumps({'error': 'Internal server error'})
+        }
+
+def validate_token(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate JWT access token."""
+    try:
+        body = json.loads(event.get('body', '{}'))
+        token = body.get('token', '')
+
+        if not token:
+            # Also check Authorization header
+            auth_header = event.get('headers', {}).get('authorization', '')
+            if auth_header.startswith('Bearer '):
+                token = auth_header[7:]
+            else:
+                return {
+                    'statusCode': 400,
+                    'headers': {'Content-Type': 'application/json'},
+                    'body': json.dumps({'error': 'Token is required'})
+                }
+
+        try:
+            payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+
+            # Check if it's an access token
+            if payload.get('type') != 'access':
+                return {
+                    'statusCode': 401,
+                    'headers': {'Content-Type': 'application/json'},
+                    'body': json.dumps({'error': 'Invalid token type'})
+                }
+
+            return {
+                'statusCode': 200,
+                'headers': {'Content-Type': 'application/json'},
+                'body': json.dumps({
+                    'valid': True,
+                    'user': {
+                        'user_id': payload.get('user_id'),
+                        'email': payload.get('sub')
+                    },
+                    'expires_at': payload.get('exp')
+                })
+            }
+        except jwt.ExpiredSignatureError:
+            return {
+                'statusCode': 401,
+                'headers': {'Content-Type': 'application/json'},
+                'body': json.dumps({
+                    'valid': False,
+                    'error': 'Token expired',
+                    'code': 'TOKEN_EXPIRED'
+                })
+            }
+        except jwt.InvalidTokenError:
+            return {
+                'statusCode': 401,
+                'headers': {'Content-Type': 'application/json'},
+                'body': json.dumps({
+                    'valid': False,
+                    'error': 'Invalid token',
+                    'code': 'INVALID_TOKEN'
+                })
+            }
+
+    except Exception as e:
+        print(f"Error in validate_token: {str(e)}")
+        return {
+            'statusCode': 500,
+            'headers': {'Content-Type': 'application/json'},
+            'body': json.dumps({'error': 'Internal server error'})
+        }
+
+def refresh_access_token(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Generate new access token using refresh token."""
+    try:
+        body = json.loads(event.get('body', '{}'))
+        refresh_token = body.get('refresh_token', '')
+
+        if not refresh_token:
+            return {
+                'statusCode': 400,
+                'headers': {'Content-Type': 'application/json'},
+                'body': json.dumps({'error': 'Refresh token is required'})
+            }
+
+        conn = get_db_connection()
+        token_hash = hash_token(refresh_token)
+
+        with conn.cursor() as cur:
+            # Find and validate refresh token
+            cur.execute("""
+                SELECT rt.*, u.email
+                FROM refresh_tokens rt
+                JOIN users u ON rt.user_id = u.id
+                WHERE rt.token_hash = %s
+                AND rt.expires_at > CURRENT_TIMESTAMP
+                AND rt.is_revoked = FALSE
+            """, (token_hash,))
+
+            token_record = cur.fetchone()
+
+            if not token_record:
+                return {
+                    'statusCode': 401,
+                    'headers': {'Content-Type': 'application/json'},
+                    'body': json.dumps({
+                        'error': 'Invalid or expired refresh token',
+                        'code': 'INVALID_REFRESH_TOKEN'
+                    })
+                }
+
+            # Update last used timestamp
+            cur.execute("""
+                UPDATE refresh_tokens
+                SET last_used_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+            """, (token_record['id'],))
+            conn.commit()
+
+            # Create new access token
+            access_payload = {
+                'sub': token_record['email'],
+                'user_id': str(token_record['user_id']),
+                'type': 'access',
+                'exp': datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRATION_MINUTES),
+                'iat': datetime.utcnow()
+            }
+            new_access_token = jwt.encode(access_payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+            conn.close()
+
+            return {
+                'statusCode': 200,
+                'headers': {'Content-Type': 'application/json'},
+                'body': json.dumps({
+                    'access_token': new_access_token,
+                    'token_type': 'Bearer',
+                    'expires_in': ACCESS_TOKEN_EXPIRATION_MINUTES * 60,
+                    'user': {
+                        'user_id': str(token_record['user_id']),
+                        'email': token_record['email']
+                    }
+                })
+            }
+
+    except Exception as e:
+        print(f"Error in refresh_access_token: {str(e)}")
+        return {
+            'statusCode': 500,
+            'headers': {'Content-Type': 'application/json'},
+            'body': json.dumps({'error': 'Internal server error'})
+        }
+
+def logout(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Revoke refresh token on logout."""
+    try:
+        body = json.loads(event.get('body', '{}'))
+        refresh_token = body.get('refresh_token', '')
+
+        if not refresh_token:
+            return {
+                'statusCode': 400,
+                'headers': {'Content-Type': 'application/json'},
+                'body': json.dumps({'error': 'Refresh token is required'})
+            }
+
+        conn = get_db_connection()
+        token_hash = hash_token(refresh_token)
+
+        with conn.cursor() as cur:
+            # Revoke the refresh token
+            cur.execute("""
+                UPDATE refresh_tokens
+                SET is_revoked = TRUE
+                WHERE token_hash = %s
+            """, (token_hash,))
+            conn.commit()
+
+            affected_rows = cur.rowcount
+            conn.close()
+
+            if affected_rows > 0:
+                return {
+                    'statusCode': 200,
+                    'headers': {'Content-Type': 'application/json'},
+                    'body': json.dumps({'message': 'Logged out successfully'})
+                }
+            else:
+                return {
+                    'statusCode': 200,
+                    'headers': {'Content-Type': 'application/json'},
+                    'body': json.dumps({'message': 'Already logged out'})
+                }
+
+    except Exception as e:
+        print(f"Error in logout: {str(e)}")
+        return {
+            'statusCode': 500,
+            'headers': {'Content-Type': 'application/json'},
+            'body': json.dumps({'error': 'Internal server error'})
+        }
