@@ -1,0 +1,385 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: AI Podcast Summarizer - Complete Production Stack
+
+Globals:
+  Function:
+    Timeout: 30
+    MemorySize: 256
+    Runtime: python3.11
+    Environment:
+      Variables:
+        PODCAST_INDEX_API_KEY: !Ref PodcastIndexApiKey
+        PODCAST_INDEX_API_SECRET: !Ref PodcastIndexApiSecret
+        JWT_SECRET_KEY: !Ref JwtSecretKey
+        DB_HOST: !Ref DatabaseHost
+        DB_NAME: !Ref DatabaseName
+        DB_USER: !Ref DatabaseUser
+        DB_PASSWORD: !Ref DatabasePassword
+
+Parameters:
+  PodcastIndexApiKey:
+    Type: String
+    Description: Podcast Index API Key
+    NoEcho: true
+
+  PodcastIndexApiSecret:
+    Type: String
+    Description: Podcast Index API Secret
+    NoEcho: true
+
+  JwtSecretKey:
+    Type: String
+    Description: JWT Secret Key for authentication
+    NoEcho: true
+    Default: 'demo-secret-key-change-in-production'
+
+  DatabaseHost:
+    Type: String
+    Description: RDS Database Host
+    Default: 'bedrockwsdbinstance.chuow2w8yox8.us-west-2.rds.amazonaws.com'
+
+  DatabaseName:
+    Type: String
+    Description: Database Name
+    Default: 'postgres'
+
+  DatabaseUser:
+    Type: String
+    Description: Database Username
+    Default: 'bedrockuser'
+
+  DatabasePassword:
+    Type: String
+    Description: Database Password
+    NoEcho: true
+
+Resources:
+  # API Gateway
+  PodcastApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      Name: !Sub '${AWS::StackName}-api'
+      StageName: prod
+      CorsConfiguration:
+        AllowOrigins:
+          - '*'
+        AllowHeaders:
+          - '*'
+        AllowMethods:
+          - GET
+          - POST
+          - DELETE
+          - OPTIONS
+
+  # Core Lambda Functions
+  PodcastSearchLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-podcast-search'
+      CodeUri: lambdas/podcast_search/
+      Handler: app_simple.lambda_handler
+      Events:
+        Search:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /podcasts/search
+            Method: GET
+        Trending:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /podcasts/trending
+            Method: GET
+        PodcastDetails:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /podcasts/{id}
+            Method: GET
+        PodcastEpisodes:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /podcasts/{id}/episodes
+            Method: GET
+        EpisodeDetails:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /episodes/{id}
+            Method: GET
+        RecentEpisodes:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /episodes/recent
+            Method: GET
+
+  AuthLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-auth'
+      CodeUri: lambdas/auth/
+      Handler: app_simple.lambda_handler
+      VpcConfig:
+        SecurityGroupIds:
+          - sg-04c2a09b29234fb00
+        SubnetIds:
+          - subnet-023a2d85d9a71efb7
+          - subnet-042b20fc504cc8f79
+      Events:
+        Login:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /auth/login
+            Method: POST
+        Register:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /auth/register
+            Method: POST
+
+  DocsLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-docs'
+      CodeUri: lambdas/docs/
+      Handler: app.lambda_handler
+      Events:
+        Docs:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /docs
+            Method: GET
+        OpenAPI:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /docs/openapi
+            Method: GET
+        Redoc:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /docs/redoc
+            Method: GET
+
+  IngestionLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-ingestion'
+      CodeUri: lambdas/ingestion/
+      Handler: app.lambda_handler
+      Timeout: 300
+      VpcConfig:
+        SecurityGroupIds:
+          - sg-04c2a09b29234fb00
+        SubnetIds:
+          - subnet-023a2d85d9a71efb7
+          - subnet-042b20fc504cc8f79
+      Environment:
+        Variables:
+          AUDIO_BUCKET_NAME: 'podcast-audio-uploads-1759145268'
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+                - s3:HeadObject
+              Resource:
+                - 'arn:aws:s3:::podcast-audio-uploads-1759145268/*'
+                - 'arn:aws:s3:::podcast-transcripts-1759145268/*'
+            - Effect: Allow
+              Action:
+                - s3:ListBucket
+              Resource:
+                - 'arn:aws:s3:::podcast-audio-uploads-1759145268'
+                - 'arn:aws:s3:::podcast-transcripts-1759145268'
+      Events:
+        GetEpisodeSummary:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /episodes/{episodeId}/summary
+            Method: GET
+        CreateEpisodeSummary:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /episodes/{episodeId}/summary
+            Method: POST
+
+  UserSubscriptionsLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-user-subscriptions'
+      CodeUri: lambdas/user_subscriptions/
+      Handler: app.lambda_handler
+      Timeout: 60
+      VpcConfig:
+        SecurityGroupIds:
+          - sg-04c2a09b29234fb00
+        SubnetIds:
+          - subnet-023a2d85d9a71efb7
+          - subnet-042b20fc504cc8f79
+      Events:
+        Subscribe:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /users/me/subscriptions
+            Method: POST
+        ListSubscriptions:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /users/me/subscriptions
+            Method: GET
+        Unsubscribe:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /users/me/subscriptions/{podcastId}
+            Method: DELETE
+        SubscriptionEpisodes:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /users/me/subscriptions/{podcastId}/episodes
+            Method: GET
+        SubscriptionEpisodeDetail:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /users/me/subscriptions/{podcastId}/episodes/{episodeId}
+            Method: GET
+        FavoriteEpisodes:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /users/me/favorites
+            Method: GET
+        AddFavoriteEpisode:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /users/me/favorites/{episodeId}
+            Method: POST
+        RemoveFavoriteEpisode:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /users/me/favorites/{episodeId}
+            Method: DELETE
+
+  CategoriesLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-categories'
+      CodeUri: lambdas/
+      Handler: categories/app.lambda_handler
+      VpcConfig:
+        SecurityGroupIds:
+          - sg-04c2a09b29234fb00
+        SubnetIds:
+          - subnet-023a2d85d9a71efb7
+          - subnet-042b20fc504cc8f79
+      Events:
+        ListCategories:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /categories
+            Method: GET
+
+  DbInitLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-db-init'
+      CodeUri: lambdas/
+      Handler: db_init/app.lambda_handler
+      Timeout: 60
+      Description: Initialize database tables and seed data
+      VpcConfig:
+        SecurityGroupIds:
+          - sg-04c2a09b29234fb00
+        SubnetIds:
+          - subnet-023a2d85d9a71efb7
+          - subnet-042b20fc504cc8f79
+
+  # Transcription Lambda - triggered by S3 audio uploads
+  TranscriptionLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-transcription'
+      CodeUri: lambdas/transcription/
+      Handler: app.lambda_handler
+      Timeout: 300
+      VpcConfig:
+        SecurityGroupIds:
+          - sg-04c2a09b29234fb00
+        SubnetIds:
+          - subnet-023a2d85d9a71efb7
+          - subnet-042b20fc504cc8f79
+      Environment:
+        Variables:
+          TRANSCRIPT_BUCKET: 'podcast-transcripts-1759145268'
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+              Resource:
+                - 'arn:aws:s3:::podcast-audio-uploads-1759145268/*'
+                - 'arn:aws:s3:::podcast-transcripts-1759145268/*'
+            - Effect: Allow
+              Action:
+                - transcribe:StartTranscriptionJob
+                - transcribe:GetTranscriptionJob
+              Resource: '*'
+      # Note: S3 event configuration should be done manually or via AWS CLI
+      # since the buckets already exist
+
+  # Summarization Lambda - triggered by S3 transcript uploads
+  SummarizationLambda:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-summarization'
+      CodeUri: lambdas/
+      Handler: summarization/app.lambda_handler
+      Timeout: 300
+      VpcConfig:
+        SecurityGroupIds:
+          - sg-04c2a09b29234fb00
+        SubnetIds:
+          - subnet-023a2d85d9a71efb7
+          - subnet-042b20fc504cc8f79
+      Environment:
+        Variables:
+          TRANSCRIPT_BUCKET: 'podcast-transcripts-1759145268'
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource:
+                - 'arn:aws:s3:::podcast-transcripts-1759145268/*'
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource:
+                - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/anthropic.claude-3-sonnet-20240229-v1:0'
+      # Note: S3 event configuration should be done manually or via AWS CLI
+      # since the buckets already exist
+
+Outputs:
+  ApiUrl:
+    Description: API Gateway endpoint URL
+    Value: !Sub 'https://${PodcastApi}.execute-api.${AWS::Region}.amazonaws.com'

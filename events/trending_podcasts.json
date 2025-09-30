@@ -1,0 +1,14 @@
+{
+  "version": "2.0",
+  "routeKey": "GET /podcasts/trending",
+  "rawPath": "/prod/podcasts/trending",
+  "requestContext": {
+    "http": {
+      "method": "GET",
+      "path": "/prod/podcasts/trending"
+    }
+  },
+  "queryStringParameters": {
+    "max": "5"
+  }
+}
