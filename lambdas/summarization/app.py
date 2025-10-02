@@ -9,11 +9,13 @@ import urllib.parse
 # Add shared directory to path
 sys.path.insert(0, '/var/task')
 
-from shared import get_db, EpisodeSummary, Category
+from shared import get_db, EpisodeSummary, Category, EpisodeSummaryCategory
 
 # Configuration
 s3_client = boto3.client('s3')
-bedrock_client = boto3.client('bedrock-runtime', region_name='us-west-2')
+bedrock_region = os.environ.get('BEDROCK_REGION', 'us-west-2')
+bedrock_model_id = os.environ.get('BEDROCK_MODEL_ID', 'amazon.nova-micro-v1:0')
+bedrock_client = boto3.client('bedrock-runtime', region_name=bedrock_region)
 
 # Categories for classification
 PODCAST_CATEGORIES = [
@@ -62,27 +64,27 @@ Please provide your response in the following JSON format:
 }}"""
 
     try:
-        # Call Claude 3.5 Sonnet v2 via Bedrock
+        # Call AI model via Bedrock (Claude Haiku format)
         response = bedrock_client.invoke_model(
-            modelId='anthropic.claude-3-5-sonnet-20241022-v2:0',
+            modelId=bedrock_model_id,
             contentType='application/json',
             accept='application/json',
             body=json.dumps({
+                "anthropic_version": "bedrock-2023-05-31",
+                "max_tokens": 1000,
+                "temperature": 0.3,
                 "messages": [
                     {
                         "role": "user",
                         "content": prompt
                     }
-                ],
-                "anthropic_version": "bedrock-2023-05-31",
-                "max_tokens": 1000,
-                "temperature": 0.3
+                ]
             })
         )
 
         response_body = json.loads(response['body'].read())
 
-        # Parse Claude's response
+        # Parse Claude response
         content = response_body.get('content', [{}])[0].get('text', '{}')
         result = json.loads(content)
 
@@ -146,49 +148,60 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
 
                 print(f"Generated summary for episode {episode_id}, category: {category}")
 
-                # Update or create database record with summary
-                with get_db() as db:
-                    episode_summary = db.query(EpisodeSummary).filter_by(
-                        podcast_index_episode_id=int(episode_id)
-                    ).first()
+                # Update or create database record with summary (optional - may fail for large IDs)
+                try:
+                    with get_db() as db:
+                        episode_summary = db.query(EpisodeSummary).filter_by(
+                            podcast_index_episode_id=int(episode_id)
+                        ).first()
 
-                    if episode_summary:
-                        # Update existing record
-                        episode_summary.status = 'COMPLETED'
-                        episode_summary.summary = summary
-                        episode_summary.category = category
-                        episode_summary.transcript_text = transcript[:5000]  # Store first 5000 chars
-                        print(f"Updated episode {episode_id} with summary and category")
-                    else:
-                        # Create new record
-                        new_summary = EpisodeSummary(
-                            podcast_index_episode_id=int(episode_id),
-                            podcast_index_feed_id=int(podcast_id),
-                            status='COMPLETED',
-                            summary=summary,
-                            category=category,
-                            transcript_text=transcript[:5000]
-                        )
-                        db.add(new_summary)
-                        print(f"Created new episode summary for {episode_id}")
+                        if episode_summary:
+                            # Update existing record
+                            episode_summary.status = 'COMPLETED'
+                            episode_summary.summary = summary
+                            episode_summary.transcript_text = transcript[:5000]  # Store first 5000 chars
+                        else:
+                            # Create new record
+                            episode_summary = EpisodeSummary(
+                                podcast_index_episode_id=int(episode_id),
+                                status='COMPLETED',
+                                summary=summary,
+                                transcript_text=transcript[:5000]
+                            )
+                            db.add(episode_summary)
+                            db.flush()  # Get the ID
 
-                # Also save summary to S3 for API access
-                summary_s3_key = f"{episode_id}_summary.json"
-                summary_data = {
-                    'episode_id': int(episode_id),
-                    'podcast_id': int(podcast_id),
-                    'status': 'COMPLETED',
-                    'summary': summary,
-                    'category': category,
-                    'completed_at': time.time()
-                }
-                s3_client.put_object(
-                    Bucket=bucket_name,
-                    Key=summary_s3_key,
-                    Body=json.dumps(summary_data, indent=2),
-                    ContentType='application/json'
-                )
-                print(f"Saved summary to S3: {summary_s3_key}")
+                        # Look up category by name
+                        category_obj = db.query(Category).filter_by(name=category).first()
+
+                        if category_obj:
+                            # Check if category relationship already exists
+                            existing_category = db.query(EpisodeSummaryCategory).filter_by(
+                                episode_summary_id=episode_summary.id,
+                                category_id=category_obj.id
+                            ).first()
+
+                            if not existing_category:
+                                # Create category relationship
+                                episode_category = EpisodeSummaryCategory(
+                                    episode_summary_id=episode_summary.id,
+                                    category_id=category_obj.id
+                                )
+                                db.add(episode_category)
+                                print(f"Added category relationship: {category}")
+                        else:
+                            print(f"Warning: Category '{category}' not found in database")
+
+                        db.commit()
+                        print(f"Saved episode {episode_id} with summary and category: {category}")
+
+                except Exception as db_error:
+                    print(f"Error: Could not save to database: {db_error}")
+                    import traceback
+                    traceback.print_exc()
+                    raise  # Fail the Lambda if DB save fails
+
+                print(f"✅ Successfully saved summary for episode {episode_id} to database")
 
             except Exception as e:
                 print(f"Error processing transcript for episode {episode_id}: {e}")
