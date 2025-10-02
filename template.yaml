@@ -1,21 +1,6 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
-Description: AI Podcast Summarizer - Complete Production Stack
-
-Globals:
-  Function:
-    Timeout: 30
-    MemorySize: 256
-    Runtime: python3.11
-    Environment:
-      Variables:
-        PODCAST_INDEX_API_KEY: !Ref PodcastIndexApiKey
-        PODCAST_INDEX_API_SECRET: !Ref PodcastIndexApiSecret
-        JWT_SECRET_KEY: !Ref JwtSecretKey
-        DB_HOST: !Ref DatabaseHost
-        DB_NAME: !Ref DatabaseName
-        DB_USER: !Ref DatabaseUser
-        DB_PASSWORD: !Ref DatabasePassword
+Description: Podcast Summarizer Serverless - Complete Infrastructure
 
 Parameters:
   PodcastIndexApiKey:
@@ -34,33 +19,288 @@ Parameters:
     NoEcho: true
     Default: 'demo-secret-key-change-in-production'
 
-  DatabaseHost:
+  DatabaseMasterPassword:
     Type: String
-    Description: RDS Database Host
-    Default: 'bedrockwsdbinstance.chuow2w8yox8.us-west-2.rds.amazonaws.com'
-
-  DatabaseName:
-    Type: String
-    Description: Database Name
-    Default: 'postgres'
-
-  DatabaseUser:
-    Type: String
-    Description: Database Username
-    Default: 'bedrockuser'
-
-  DatabasePassword:
-    Type: String
-    Description: Database Password
+    Description: Database Master Password
     NoEcho: true
+    MinLength: 8
+
+  Environment:
+    Type: String
+    Description: Environment name
+    Default: prod
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+
+Globals:
+  Function:
+    Timeout: 30
+    MemorySize: 256
+    Runtime: python3.11
+    Architectures:
+      - x86_64
+    Environment:
+      Variables:
+        PODCAST_INDEX_API_KEY: !Ref PodcastIndexApiKey
+        PODCAST_INDEX_API_SECRET: !Ref PodcastIndexApiSecret
+        JWT_SECRET_KEY: !Ref JwtSecretKey
+        DB_HOST: !GetAtt PodcastDatabase.Endpoint.Address
+        DB_NAME: podcastdb
+        DB_USER: podcastadmin
+        DB_PASSWORD: !Ref DatabaseMasterPassword
+        DB_PORT: '5432'
+        BEDROCK_MODEL_ID: 'anthropic.claude-3-5-sonnet-20241022-v2:0'
+        BEDROCK_REGION: !Ref AWS::Region
 
 Resources:
+  # ============================================
+  # VPC and Network Infrastructure
+  # ============================================
+  PodcastVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-vpc'
+
+  # Internet Gateway
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-igw'
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref PodcastVPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # Public Subnets (for NAT Gateway)
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref PodcastVPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-public-subnet-1'
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref PodcastVPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-public-subnet-2'
+
+  # Private Subnets (for Lambda and RDS)
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref PodcastVPC
+      CidrBlock: 10.0.10.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-private-subnet-1'
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref PodcastVPC
+      CidrBlock: 10.0.11.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-private-subnet-2'
+
+  # NAT Gateway (for Lambda internet access)
+  NatGatewayEIP:
+    Type: AWS::EC2::EIP
+    DependsOn: AttachGateway
+    Properties:
+      Domain: vpc
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatGatewayEIP.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-nat'
+
+  # Route Tables
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref PodcastVPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-public-rt'
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref PodcastVPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-private-rt'
+
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet1
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet2
+      RouteTableId: !Ref PrivateRouteTable
+
+  # Security Groups
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for Lambda functions
+      VpcId: !Ref PodcastVPC
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-lambda-sg'
+
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for RDS database
+      VpcId: !Ref PodcastVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref LambdaSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-db-sg'
+
+  # ============================================
+  # RDS PostgreSQL Database
+  # ============================================
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Subnet group for podcast database
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-db-subnet-group'
+
+  PodcastDatabase:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceIdentifier: !Sub '${AWS::StackName}-db'
+      Engine: postgres
+      EngineVersion: '15.14'
+      DBInstanceClass: db.t3.micro
+      AllocatedStorage: 20
+      StorageType: gp2
+      DBName: podcastdb
+      MasterUsername: podcastadmin
+      MasterUserPassword: !Ref DatabaseMasterPassword
+      VPCSecurityGroups:
+        - !Ref DatabaseSecurityGroup
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      PubliclyAccessible: false
+      BackupRetentionPeriod: 7
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-database'
+
+  # ============================================
+  # S3 Buckets (WITHOUT NotificationConfiguration initially)
+  # ============================================
+  AudioBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-audio-${AWS::AccountId}'
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldAudio
+            Status: Enabled
+            ExpirationInDays: 30
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-audio'
+
+  TranscriptBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-transcripts-${AWS::AccountId}'
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldTranscripts
+            Status: Enabled
+            ExpirationInDays: 90
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-transcripts'
+
+  # ============================================
   # API Gateway
+  # ============================================
   PodcastApi:
     Type: AWS::Serverless::HttpApi
     Properties:
       Name: !Sub '${AWS::StackName}-api'
-      StageName: prod
+      StageName: !Ref Environment
       CorsConfiguration:
         AllowOrigins:
           - '*'
@@ -69,16 +309,28 @@ Resources:
         AllowMethods:
           - GET
           - POST
+          - PUT
           - DELETE
           - OPTIONS
 
-  # Core Lambda Functions
+  # ============================================
+  # Lambda Functions
+  # ============================================
+
+  # 1. Podcast Search Lambda (No VPC - needs internet access)
   PodcastSearchLambda:
     Type: AWS::Serverless::Function
+    DependsOn: PodcastDatabase
     Properties:
       FunctionName: !Sub '${AWS::StackName}-podcast-search'
       CodeUri: lambdas/podcast_search/
-      Handler: app_simple.lambda_handler
+      Handler: app.lambda_handler
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
       Events:
         Search:
           Type: HttpApi
@@ -117,18 +369,20 @@ Resources:
             Path: /episodes/recent
             Method: GET
 
+  # 2. Auth Lambda (VPC - needs DB access)
   AuthLambda:
     Type: AWS::Serverless::Function
+    DependsOn: PodcastDatabase
     Properties:
       FunctionName: !Sub '${AWS::StackName}-auth'
       CodeUri: lambdas/auth/
-      Handler: app_simple.lambda_handler
+      Handler: app.lambda_handler
       VpcConfig:
         SecurityGroupIds:
-          - sg-04c2a09b29234fb00
+          - !Ref LambdaSecurityGroup
         SubnetIds:
-          - subnet-023a2d85d9a71efb7
-          - subnet-042b20fc504cc8f79
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
       Events:
         Login:
           Type: HttpApi
@@ -143,80 +397,32 @@ Resources:
             Path: /auth/register
             Method: POST
 
-  DocsLambda:
+  # 3. Categories Lambda (VPC - needs DB access)
+  CategoriesLambda:
     Type: AWS::Serverless::Function
+    DependsOn: PodcastDatabase
     Properties:
-      FunctionName: !Sub '${AWS::StackName}-docs'
-      CodeUri: lambdas/docs/
+      FunctionName: !Sub '${AWS::StackName}-categories'
+      CodeUri: lambdas/categories/
       Handler: app.lambda_handler
-      Events:
-        Docs:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref PodcastApi
-            Path: /docs
-            Method: GET
-        OpenAPI:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref PodcastApi
-            Path: /docs/openapi
-            Method: GET
-        Redoc:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref PodcastApi
-            Path: /docs/redoc
-            Method: GET
-
-  IngestionLambda:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub '${AWS::StackName}-ingestion'
-      CodeUri: lambdas/ingestion/
-      Handler: app.lambda_handler
-      Timeout: 300
       VpcConfig:
         SecurityGroupIds:
-          - sg-04c2a09b29234fb00
+          - !Ref LambdaSecurityGroup
         SubnetIds:
-          - subnet-023a2d85d9a71efb7
-          - subnet-042b20fc504cc8f79
-      Environment:
-        Variables:
-          AUDIO_BUCKET_NAME: 'podcast-audio-uploads-1759145268'
-      Policies:
-        - Statement:
-            - Effect: Allow
-              Action:
-                - s3:PutObject
-                - s3:GetObject
-                - s3:HeadObject
-              Resource:
-                - 'arn:aws:s3:::podcast-audio-uploads-1759145268/*'
-                - 'arn:aws:s3:::podcast-transcripts-1759145268/*'
-            - Effect: Allow
-              Action:
-                - s3:ListBucket
-              Resource:
-                - 'arn:aws:s3:::podcast-audio-uploads-1759145268'
-                - 'arn:aws:s3:::podcast-transcripts-1759145268'
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
       Events:
-        GetEpisodeSummary:
+        GetCategories:
           Type: HttpApi
           Properties:
             ApiId: !Ref PodcastApi
-            Path: /episodes/{episodeId}/summary
+            Path: /categories
             Method: GET
-        CreateEpisodeSummary:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref PodcastApi
-            Path: /episodes/{episodeId}/summary
-            Method: POST
 
+  # 4. User Subscriptions Lambda (VPC - needs DB access)
   UserSubscriptionsLambda:
     Type: AWS::Serverless::Function
+    DependsOn: PodcastDatabase
     Properties:
       FunctionName: !Sub '${AWS::StackName}-user-subscriptions'
       CodeUri: lambdas/user_subscriptions/
@@ -224,10 +430,10 @@ Resources:
       Timeout: 60
       VpcConfig:
         SecurityGroupIds:
-          - sg-04c2a09b29234fb00
+          - !Ref LambdaSecurityGroup
         SubnetIds:
-          - subnet-023a2d85d9a71efb7
-          - subnet-042b20fc504cc8f79
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
       Events:
         Subscribe:
           Type: HttpApi
@@ -247,75 +453,106 @@ Resources:
             ApiId: !Ref PodcastApi
             Path: /users/me/subscriptions/{podcastId}
             Method: DELETE
-        SubscriptionEpisodes:
+        GetRecommendations:
           Type: HttpApi
           Properties:
             ApiId: !Ref PodcastApi
-            Path: /users/me/subscriptions/{podcastId}/episodes
+            Path: /users/me/recommendations
             Method: GET
-        SubscriptionEpisodeDetail:
+        GetCategories:
           Type: HttpApi
           Properties:
             ApiId: !Ref PodcastApi
-            Path: /users/me/subscriptions/{podcastId}/episodes/{episodeId}
+            Path: /users/me/categories
             Method: GET
+        AddCategory:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /users/me/categories
+            Method: POST
+        RemoveCategory:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /users/me/categories/{categoryId}
+            Method: DELETE
         FavoriteEpisodes:
           Type: HttpApi
           Properties:
             ApiId: !Ref PodcastApi
             Path: /users/me/favorites
             Method: GET
-        AddFavoriteEpisode:
+        AddFavorite:
           Type: HttpApi
           Properties:
             ApiId: !Ref PodcastApi
             Path: /users/me/favorites/{episodeId}
             Method: POST
-        RemoveFavoriteEpisode:
+        RemoveFavorite:
           Type: HttpApi
           Properties:
             ApiId: !Ref PodcastApi
             Path: /users/me/favorites/{episodeId}
             Method: DELETE
 
-  CategoriesLambda:
+  # 5. Ingestion Lambda (VPC - needs DB and S3 access)
+  IngestionLambda:
     Type: AWS::Serverless::Function
+    DependsOn:
+      - PodcastDatabase
+      - AudioBucket
+      - TranscriptBucket
     Properties:
-      FunctionName: !Sub '${AWS::StackName}-categories'
-      CodeUri: lambdas/
-      Handler: categories/app.lambda_handler
+      FunctionName: !Sub '${AWS::StackName}-ingestion'
+      CodeUri: lambdas/ingestion/
+      Handler: app.lambda_handler
+      Timeout: 300
       VpcConfig:
         SecurityGroupIds:
-          - sg-04c2a09b29234fb00
+          - !Ref LambdaSecurityGroup
         SubnetIds:
-          - subnet-023a2d85d9a71efb7
-          - subnet-042b20fc504cc8f79
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
+      Environment:
+        Variables:
+          AUDIO_BUCKET_NAME: !Ref AudioBucket
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+                - s3:HeadObject
+              Resource:
+                - !Sub '${AudioBucket.Arn}/*'
+                - !Sub '${TranscriptBucket.Arn}/*'
+            - Effect: Allow
+              Action:
+                - s3:ListBucket
+              Resource:
+                - !GetAtt AudioBucket.Arn
+                - !GetAtt TranscriptBucket.Arn
       Events:
-        ListCategories:
+        GetEpisodeSummary:
           Type: HttpApi
           Properties:
             ApiId: !Ref PodcastApi
-            Path: /categories
+            Path: /episodes/{episodeId}/summary
             Method: GET
+        CreateEpisodeSummary:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PodcastApi
+            Path: /episodes/{episodeId}/summary
+            Method: POST
 
-  DbInitLambda:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub '${AWS::StackName}-db-init'
-      CodeUri: lambdas/
-      Handler: db_init/app.lambda_handler
-      Timeout: 60
-      Description: Initialize database tables and seed data
-      VpcConfig:
-        SecurityGroupIds:
-          - sg-04c2a09b29234fb00
-        SubnetIds:
-          - subnet-023a2d85d9a71efb7
-          - subnet-042b20fc504cc8f79
-
-  # Transcription Lambda - triggered by S3 audio uploads
+  # 6. Transcription Lambda (VPC - triggered by S3)
   TranscriptionLambda:
     Type: AWS::Serverless::Function
+    DependsOn:
+      - AudioBucket
+      - TranscriptBucket
     Properties:
       FunctionName: !Sub '${AWS::StackName}-transcription'
       CodeUri: lambdas/transcription/
@@ -323,13 +560,14 @@ Resources:
       Timeout: 300
       VpcConfig:
         SecurityGroupIds:
-          - sg-04c2a09b29234fb00
+          - !Ref LambdaSecurityGroup
         SubnetIds:
-          - subnet-023a2d85d9a71efb7
-          - subnet-042b20fc504cc8f79
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
       Environment:
         Variables:
-          TRANSCRIPT_BUCKET: 'podcast-transcripts-1759145268'
+          AUDIO_BUCKET_NAME: !Ref AudioBucket
+          TRANSCRIPT_BUCKET_NAME: !Ref TranscriptBucket
       Policies:
         - Statement:
             - Effect: Allow
@@ -337,49 +575,241 @@ Resources:
                 - s3:GetObject
                 - s3:PutObject
               Resource:
-                - 'arn:aws:s3:::podcast-audio-uploads-1759145268/*'
-                - 'arn:aws:s3:::podcast-transcripts-1759145268/*'
+                - !Sub '${AudioBucket.Arn}/*'
+                - !Sub '${TranscriptBucket.Arn}/*'
             - Effect: Allow
               Action:
                 - transcribe:StartTranscriptionJob
                 - transcribe:GetTranscriptionJob
               Resource: '*'
-      # Note: S3 event configuration should be done manually or via AWS CLI
-      # since the buckets already exist
 
-  # Summarization Lambda - triggered by S3 transcript uploads
+  # Lambda Permission for S3 to invoke Transcription Lambda
+  TranscriptionLambdaS3Permission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref TranscriptionLambda
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !GetAtt AudioBucket.Arn
+
+  # 7. Summarization Lambda (VPC - triggered by S3)
   SummarizationLambda:
     Type: AWS::Serverless::Function
+    DependsOn:
+      - PodcastDatabase
+      - TranscriptBucket
     Properties:
       FunctionName: !Sub '${AWS::StackName}-summarization'
-      CodeUri: lambdas/
-      Handler: summarization/app.lambda_handler
+      CodeUri: lambdas/summarization/
+      Handler: app.lambda_handler
       Timeout: 300
+      MemorySize: 1024
       VpcConfig:
         SecurityGroupIds:
-          - sg-04c2a09b29234fb00
+          - !Ref LambdaSecurityGroup
         SubnetIds:
-          - subnet-023a2d85d9a71efb7
-          - subnet-042b20fc504cc8f79
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
       Environment:
         Variables:
-          TRANSCRIPT_BUCKET: 'podcast-transcripts-1759145268'
+          TRANSCRIPT_BUCKET_NAME: !Ref TranscriptBucket
       Policies:
         - Statement:
             - Effect: Allow
               Action:
                 - s3:GetObject
               Resource:
-                - 'arn:aws:s3:::podcast-transcripts-1759145268/*'
+                - !Sub '${TranscriptBucket.Arn}/*'
             - Effect: Allow
               Action:
                 - bedrock:InvokeModel
-              Resource:
-                - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/anthropic.claude-3-sonnet-20240229-v1:0'
-      # Note: S3 event configuration should be done manually or via AWS CLI
-      # since the buckets already exist
+              Resource: '*'
+
+  # Lambda Permission for S3 to invoke Summarization Lambda
+  SummarizationLambdaS3Permission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SummarizationLambda
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !GetAtt TranscriptBucket.Arn
+
+  # 8. DB Init Lambda (VPC - needs DB access)
+  DbInitLambda:
+    Type: AWS::Serverless::Function
+    DependsOn: PodcastDatabase
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-db-init'
+      CodeUri: lambdas/db_init/
+      Handler: app.lambda_handler
+      Timeout: 300
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
+
+  # ============================================
+  # S3 Event Notifications (added AFTER Lambda permissions exist)
+  # ============================================
+
+  # Custom resource to add S3 notification after Lambda permission exists
+  AudioBucketNotification:
+    Type: Custom::S3BucketNotification
+    DependsOn:
+      - TranscriptionLambdaS3Permission
+    Properties:
+      ServiceToken: !GetAtt S3NotificationFunction.Arn
+      BucketName: !Ref AudioBucket
+      LambdaFunctionArn: !GetAtt TranscriptionLambda.Arn
+      Events:
+        - s3:ObjectCreated:*
+      Prefix: 'audio/'
+
+  TranscriptBucketNotification:
+    Type: Custom::S3BucketNotification
+    DependsOn:
+      - SummarizationLambdaS3Permission
+    Properties:
+      ServiceToken: !GetAtt S3NotificationFunction.Arn
+      BucketName: !Ref TranscriptBucket
+      LambdaFunctionArn: !GetAtt SummarizationLambda.Arn
+      Events:
+        - s3:ObjectCreated:*
+      Prefix: 'transcripts/'
+
+  # Custom Lambda to handle S3 notification configuration
+  S3NotificationFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-s3-notification-handler'
+      Runtime: python3.11
+      Handler: index.handler
+      Role: !GetAtt S3NotificationFunctionRole.Arn
+      Timeout: 60
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import cfnresponse
+
+          s3 = boto3.client('s3')
+
+          def handler(event, context):
+              try:
+                  print(f"Event: {json.dumps(event)}")
+
+                  if event['RequestType'] == 'Delete':
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+                      return
+
+                  bucket_name = event['ResourceProperties']['BucketName']
+                  lambda_arn = event['ResourceProperties']['LambdaFunctionArn']
+                  events = event['ResourceProperties'].get('Events', ['s3:ObjectCreated:*'])
+                  prefix = event['ResourceProperties'].get('Prefix', '')
+
+                  # Get existing notification configuration
+                  try:
+                      existing = s3.get_bucket_notification_configuration(Bucket=bucket_name)
+                      lambda_configs = existing.get('LambdaFunctionConfigurations', [])
+                  except:
+                      lambda_configs = []
+
+                  # Add new configuration
+                  new_config = {
+                      'LambdaFunctionArn': lambda_arn,
+                      'Events': events
+                  }
+
+                  if prefix:
+                      new_config['Filter'] = {
+                          'Key': {
+                              'FilterRules': [{'Name': 'prefix', 'Value': prefix}]
+                          }
+                      }
+
+                  # Check if already exists
+                  exists = False
+                  for config in lambda_configs:
+                      if config.get('LambdaFunctionArn') == lambda_arn:
+                          exists = True
+                          break
+
+                  if not exists:
+                      lambda_configs.append(new_config)
+
+                      # Update notification configuration
+                      s3.put_bucket_notification_configuration(
+                          Bucket=bucket_name,
+                          NotificationConfiguration={
+                              'LambdaFunctionConfigurations': lambda_configs
+                          }
+                      )
+
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+              except Exception as e:
+                  print(f"Error: {str(e)}")
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {}, reason=str(e))
+
+  S3NotificationFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: S3NotificationPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetBucketNotification
+                  - s3:PutBucketNotification
+                Resource:
+                  - !GetAtt AudioBucket.Arn
+                  - !GetAtt TranscriptBucket.Arn
 
 Outputs:
   ApiUrl:
     Description: API Gateway endpoint URL
-    Value: !Sub 'https://${PodcastApi}.execute-api.${AWS::Region}.amazonaws.com'
+    Value: !Sub 'https://${PodcastApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}'
+    Export:
+      Name: !Sub '${AWS::StackName}-api-url'
+
+  PodcastApiId:
+    Description: API Gateway ID
+    Value: !Ref PodcastApi
+    Export:
+      Name: !Sub '${AWS::StackName}-api-id'
+
+  DatabaseEndpoint:
+    Description: RDS Database Endpoint
+    Value: !GetAtt PodcastDatabase.Endpoint.Address
+    Export:
+      Name: !Sub '${AWS::StackName}-db-endpoint'
+
+  AudioBucketName:
+    Description: S3 Bucket for Audio Files
+    Value: !Ref AudioBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-audio-bucket'
+
+  TranscriptBucketName:
+    Description: S3 Bucket for Transcripts
+    Value: !Ref TranscriptBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-transcript-bucket'
+
+  VpcId:
+    Description: VPC ID
+    Value: !Ref PodcastVPC
+    Export:
+      Name: !Sub '${AWS::StackName}-vpc-id'
