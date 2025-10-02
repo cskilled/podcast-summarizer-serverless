@@ -7,11 +7,13 @@ from sqlalchemy import pool
 
 from alembic import context
 
-# Add the project root to the Python path
-sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+# Add the project root and lambdas to the Python path
+project_root = os.path.dirname(os.path.dirname(__file__))
+sys.path.insert(0, project_root)
+sys.path.insert(0, os.path.join(project_root, 'lambdas'))
 
 # Import models
-from database.models import Base
+from shared.models import Base
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
