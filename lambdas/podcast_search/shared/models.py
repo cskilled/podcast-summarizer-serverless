@@ -2,7 +2,7 @@
 SQLAlchemy Database Models for Podcast Summarizer
 """
 
-from sqlalchemy import Column, Integer, String, Text, Boolean, DateTime, ForeignKey, ARRAY, UniqueConstraint, Index
+from sqlalchemy import Column, Integer, BigInteger, String, Text, Boolean, DateTime, ForeignKey, ARRAY, UniqueConstraint, Index
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship
 from datetime import datetime
@@ -62,7 +62,7 @@ class EpisodeSummary(Base):
 
     id = Column(Integer, primary_key=True)
     podcast_id = Column(Integer, ForeignKey('podcasts.id'))
-    podcast_index_episode_id = Column(Integer, unique=True, nullable=False)
+    podcast_index_episode_id = Column(BigInteger, unique=True, nullable=False)
     title = Column(String(500))
     description = Column(Text)
     audio_url = Column(Text)

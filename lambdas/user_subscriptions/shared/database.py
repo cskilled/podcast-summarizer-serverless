@@ -25,8 +25,7 @@ engine = create_engine(
     poolclass=NullPool,  # Disable connection pooling for Lambda
     echo=False,  # Set to True for SQL query logging
     connect_args={
-        'connect_timeout': 10,
-        'options': '-c statement_timeout=30000'  # 30 second statement timeout
+        'connect_timeout': 10
     }
 )
 

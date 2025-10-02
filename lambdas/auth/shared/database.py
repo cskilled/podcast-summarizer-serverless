@@ -9,9 +9,9 @@ from sqlalchemy.pool import NullPool
 from contextlib import contextmanager
 
 # Database configuration from environment variables
-DB_HOST = os.environ.get('DB_HOST', 'localhost')
-DB_NAME = os.environ.get('DB_NAME', 'podcastdb')
-DB_USER = os.environ.get('DB_USER', 'podcastadmin')
+DB_HOST = os.environ.get('DB_HOST', 'bedrockwsdbinstance.chuow2w8yox8.us-west-2.rds.amazonaws.com')
+DB_NAME = os.environ.get('DB_NAME', 'postgres')
+DB_USER = os.environ.get('DB_USER', 'bedrockuser')
 DB_PASSWORD = os.environ.get('DB_PASSWORD', 'PodcastDB2024')
 DB_PORT = os.environ.get('DB_PORT', '5432')
 
@@ -25,8 +25,7 @@ engine = create_engine(
     poolclass=NullPool,  # Disable connection pooling for Lambda
     echo=False,  # Set to True for SQL query logging
     connect_args={
-        'connect_timeout': 10,
-        'options': '-c statement_timeout=30000'  # 30 second statement timeout
+        'connect_timeout': 10
     }
 )
 
